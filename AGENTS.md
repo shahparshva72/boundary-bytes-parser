@@ -6,7 +6,7 @@
 - **Run**: `go run ./cmd/seeder` (all leagues) or `go run ./cmd/seeder -league IPL,PSL` (codes from `internal/leagues/leagues.json`)
 - **Load any folder** (e.g. Cricsheet's recently_added zip): `go run ./cmd/seeder -dir /path/to/csvs`
 - **Player name/slug sync only**: `make sync-players` (`-sync-only`)
-- **Daily/weekly Cricsheet update**: `../scripts/cricsheet_update.sh [daily|full]`
+- **Daily/weekly Cricsheet update**: `scripts/cricsheet_update.sh [daily|full]`. `.github/workflows/cricsheet-update.yml` runs it against production (`DATABASE_URL` secret): daily at 02:30 UTC, full on Sundays at 04:00 UTC, or by hand from the Actions tab
 - **Test single**: `go test ./internal/parser` or `go test ./...`
 - **Clean**: `make clean`
 
