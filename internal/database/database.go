@@ -9,12 +9,46 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shahparshva72/boundary-bytes-parser/internal/models"
 )
 
 type DB struct {
 	pool *pgxpool.Pool
+	tx   pgx.Tx
+}
+
+// querier is the part of a pool or a transaction the info writes need.
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+	CopyFrom(ctx context.Context, tableName pgx.Identifier, columnNames []string, rowSrc pgx.CopyFromSource) (int64, error)
+}
+
+func (db *DB) conn() querier {
+	if db.tx != nil {
+		return db.tx
+	}
+	return db.pool
+}
+
+// InTx runs fn against a DB whose info writes share one transaction, committed
+// only if fn returns nil.
+func (db *DB) InTx(ctx context.Context, fn func(tx *DB) error) error {
+	tx, err := db.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := fn(&DB{pool: db.pool, tx: tx}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	return nil
 }
 
 func NewDB(connectionString string, maxConns ...int32) (*DB, error) {
@@ -81,10 +115,16 @@ func (db *DB) CheckLeagueExists(ctx context.Context, league string) (bool, int, 
 	return true, matchID, nil
 }
 
-// GetExistingMatchIDs returns every loaded match ID. Cricsheet match IDs are
-// globally unique, so this works for any source directory.
+// GetExistingMatchIDs returns every fully loaded match ID. The info row is
+// written last, in one transaction, so it marks a finished import; a match an
+// interrupted run left without it, or without deliveries, is loaded again.
+// Cricsheet match IDs are globally unique, so this works for any source
+// directory.
 func (db *DB) GetExistingMatchIDs(ctx context.Context) (map[int]bool, error) {
-	rows, err := db.pool.Query(ctx, `SELECT match_id FROM wpl_match`)
+	rows, err := db.pool.Query(ctx, `
+		SELECT i.match_id
+		FROM wpl_match_info i
+		WHERE EXISTS (SELECT 1 FROM wpl_delivery d WHERE d.match_id = i.match_id)`)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +339,7 @@ func (db *DB) BulkUpsertMatchInfos(ctx context.Context, infos []*models.MatchInf
 			info.PlayerOfMatch, info.Winner, info.WinnerRuns, info.WinnerWickets)
 	}
 
-	br := db.pool.SendBatch(ctx, batch)
+	br := db.conn().SendBatch(ctx, batch)
 	defer br.Close()
 
 	for range infos {
@@ -320,7 +360,7 @@ func (db *DB) BulkDeleteRelatedData(ctx context.Context, matchIDs []int) error {
 
 	tables := []string{"wpl_team", "wpl_player", "wpl_official", "wpl_person_registry"}
 	for _, table := range tables {
-		_, err := db.pool.Exec(ctx,
+		_, err := db.conn().Exec(ctx,
 			fmt.Sprintf("DELETE FROM %s WHERE match_id = ANY($1)", table), matchIDs)
 		if err != nil {
 			return fmt.Errorf("failed to delete from %s: %w", table, err)
@@ -360,7 +400,7 @@ func (db *DB) InsertTeamsBulk(ctx context.Context, teams []models.Team) (int64, 
 		rows[i] = []interface{}{t.MatchID, t.TeamName}
 	}
 
-	return db.pool.CopyFrom(ctx,
+	return db.conn().CopyFrom(ctx,
 		pgx.Identifier{"wpl_team"},
 		[]string{"match_id", "team_name"},
 		pgx.CopyFromRows(rows),
@@ -378,7 +418,7 @@ func (db *DB) InsertPlayersBulk(ctx context.Context, players []models.Player) (i
 		rows[i] = []interface{}{p.MatchID, p.TeamName, p.PlayerName}
 	}
 
-	return db.pool.CopyFrom(ctx,
+	return db.conn().CopyFrom(ctx,
 		pgx.Identifier{"wpl_player"},
 		[]string{"match_id", "team_name", "player_name"},
 		pgx.CopyFromRows(rows),
@@ -396,7 +436,7 @@ func (db *DB) InsertOfficialsBulk(ctx context.Context, officials []models.Offici
 		rows[i] = []interface{}{o.MatchID, o.OfficialType, o.OfficialName}
 	}
 
-	return db.pool.CopyFrom(ctx,
+	return db.conn().CopyFrom(ctx,
 		pgx.Identifier{"wpl_official"},
 		[]string{"match_id", "official_type", "official_name"},
 		pgx.CopyFromRows(rows),
@@ -414,7 +454,7 @@ func (db *DB) InsertPersonRegistryBulk(ctx context.Context, registry []models.Pe
 		rows[i] = []interface{}{r.MatchID, r.PersonName, r.RegistryID}
 	}
 
-	return db.pool.CopyFrom(ctx,
+	return db.conn().CopyFrom(ctx,
 		pgx.Identifier{"wpl_person_registry"},
 		[]string{"match_id", "person_name", "registry_id"},
 		pgx.CopyFromRows(rows),
