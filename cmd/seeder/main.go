@@ -112,6 +112,7 @@ func main() {
 	ctx := context.Background()
 	startTime := time.Now()
 
+	failed := 0
 	if !*syncOnly {
 		fmt.Println("Starting multi-league seed process...")
 		fmt.Printf("Concurrency: %d workers\n", *concurrency)
@@ -122,6 +123,7 @@ func main() {
 			s := seeder.NewSeeder(db, d, registry, only, register, *concurrency)
 			if err := s.Run(ctx, *skipExisting); err != nil {
 				fmt.Fprintf(os.Stderr, "Error processing %s: %v\n", d, err)
+				failed++
 			}
 		}
 	}
@@ -144,6 +146,11 @@ func main() {
 
 	elapsed := time.Since(startTime)
 	fmt.Printf("\nMulti-league seed completed in %s\n", elapsed.Round(time.Second))
+
+	if failed > 0 {
+		fmt.Fprintf(os.Stderr, "%d of %d directories failed to load\n", failed, len(directories))
+		os.Exit(1)
+	}
 }
 
 // syncPlayers keeps player identity consistent after every load: legacy slugs

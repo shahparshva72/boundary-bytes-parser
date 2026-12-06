@@ -131,13 +131,18 @@ func (s *Seeder) Run(ctx context.Context, skipExisting bool) error {
 	fmt.Println("Phase 2: Bulk writing to database...")
 	writeStart := time.Now()
 
-	if err := s.bulkWriteInfoData(ctx, parsedInfos); err != nil {
-		return fmt.Errorf("failed to write info data: %w", err)
-	}
-
 	deliveryCount, err := s.bulkWriteMatchData(ctx, parsedMatches)
 	if err != nil {
 		return fmt.Errorf("failed to write match data: %w", err)
+	}
+
+	// Info goes last and in one transaction: its row is what marks a match as
+	// loaded, so a run that stops before here is redone in full next time.
+	err = s.db.InTx(ctx, func(tx *database.DB) error {
+		return bulkWriteInfoData(ctx, tx, parsedInfos)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to write info data: %w", err)
 	}
 
 	writeDuration := time.Since(writeStart)
@@ -464,7 +469,7 @@ func (s *Seeder) bulkWriteMatchData(ctx context.Context, data []parsedMatch) (in
 
 // bulkWriteInfoData writes all info-file data (match_info, teams, players, officials, registry)
 // using bulk operations.
-func (s *Seeder) bulkWriteInfoData(ctx context.Context, data []parsedInfo) error {
+func bulkWriteInfoData(ctx context.Context, db *database.DB, data []parsedInfo) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -488,26 +493,26 @@ func (s *Seeder) bulkWriteInfoData(ctx context.Context, data []parsedInfo) error
 
 	// Bulk upsert all match infos
 	fmt.Printf("  Upserting %d match infos...\n", len(allInfos))
-	if err := s.db.BulkUpsertMatchInfos(ctx, allInfos); err != nil {
+	if err := db.BulkUpsertMatchInfos(ctx, allInfos); err != nil {
 		return fmt.Errorf("failed to bulk upsert match infos: %w", err)
 	}
 
 	// Delete related data for all matches
-	if err := s.db.BulkDeleteRelatedData(ctx, matchIDs); err != nil {
+	if err := db.BulkDeleteRelatedData(ctx, matchIDs); err != nil {
 		return fmt.Errorf("failed to delete related data: %w", err)
 	}
 
 	// Bulk insert all related data via CopyFrom
-	if _, err := s.db.InsertTeamsBulk(ctx, allTeams); err != nil {
+	if _, err := db.InsertTeamsBulk(ctx, allTeams); err != nil {
 		return fmt.Errorf("failed to bulk insert teams: %w", err)
 	}
-	if _, err := s.db.InsertPlayersBulk(ctx, allPlayers); err != nil {
+	if _, err := db.InsertPlayersBulk(ctx, allPlayers); err != nil {
 		return fmt.Errorf("failed to bulk insert players: %w", err)
 	}
-	if _, err := s.db.InsertOfficialsBulk(ctx, allOfficials); err != nil {
+	if _, err := db.InsertOfficialsBulk(ctx, allOfficials); err != nil {
 		return fmt.Errorf("failed to bulk insert officials: %w", err)
 	}
-	if _, err := s.db.InsertPersonRegistryBulk(ctx, allRegistry); err != nil {
+	if _, err := db.InsertPersonRegistryBulk(ctx, allRegistry); err != nil {
 		return fmt.Errorf("failed to bulk insert person registry: %w", err)
 	}
 
